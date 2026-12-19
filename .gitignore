@@ -1,0 +1,6 @@
+/backup/
+/archive/
+/*.js
+!/*.user.js
+/*.stub.user.js
+/bilibili-danmaku-pip.user.js
