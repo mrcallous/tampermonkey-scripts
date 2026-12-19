@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         厂长资源 · 下一集
 // @namespace    local.czzy.next-episode
-// @version      1.1.0
-// @description  在播放键右边加「下一集」。X 下一集，F 切换原生视频全屏。
+// @version      1.2.0
+// @description  在播放键右边加「下一集」，支持跳过片头和片尾。X 下一集，F 切换原生视频全屏。
 // @match        *://*.cz01.tv/v_play/*
 // @match        *://*.4kcz.com/v_play/*
 // @match        *://*.czzy.top/v_play/*
@@ -12,7 +12,9 @@
 // @match        *://159.75.162.215/*
 // @match        *://*/player/*.php*
 // @run-at       document-end
-// @grant        none
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // @updateURL    https://raw.githubusercontent.com/mrcallous/tampermonkey-scripts/main/czzy-next-episode.user.js
 // @downloadURL  https://raw.githubusercontent.com/mrcallous/tampermonkey-scripts/main/czzy-next-episode.user.js
 // ==/UserScript==
@@ -37,6 +39,72 @@
         const match = /^(?:第\s*)?(\d{1,4})(?:\s*[集话話期])?$|^EP\s*0*(\d{1,4})$/i.exec(label);
         return match ? Number(match[1] || match[2]) : null;
     };
+
+    const skipOptions = { intro: '片头', outro: '片尾' };
+    const skipKey = (part) => 'skip-' + part + '-seconds';
+    const validSeconds = (value) => Number.isFinite(value) && value >= 0;
+
+    function readSkipSettings() {
+        const settings = {};
+        for (const part of Object.keys(skipOptions)) {
+            const seconds = GM_getValue(skipKey(part), 0);
+            settings[part] = validSeconds(seconds) ? seconds : 0;
+        }
+        return settings;
+    }
+
+    function registerSkipSettings(settings, refresh) {
+        for (const [part, label] of Object.entries(skipOptions)) {
+            GM_registerMenuCommand('设置' + label + '跳过时长', () => {
+                const input = window.prompt(label + '跳过时长（秒，0 为关闭）', String(settings[part]));
+                if (input === null) return;
+                const seconds = Number(input);
+                if (!input.trim() || !validSeconds(seconds)) {
+                    window.alert('请输入大于或等于 0 的秒数。');
+                    return;
+                }
+                GM_setValue(skipKey(part), seconds);
+                settings[part] = seconds;
+                refresh();
+            });
+        }
+    }
+
+    function bindPlaybackSkips(getSettings, moveNext) {
+        const playback = new WeakMap();
+        // 媒体事件不冒泡。用捕获监听处理动态插入及复用的视频元素。
+        document.addEventListener('emptied', (event) => playback.delete(event.target), true);
+        document.addEventListener('timeupdate', (event) => {
+            const video = event.target;
+            if (!(video instanceof HTMLVideoElement) || !video.closest('.art-video-player') ||
+                video.paused || video.seeking || video.ended) return;
+
+            const settings = getSettings();
+            const { currentSrc, currentTime, duration } = video;
+            if (!settings || !Number.isFinite(duration) || duration <= 0) return;
+
+            const page = location.pathname + location.search;
+            let handled = playback.get(video);
+            if (!handled || handled.source !== currentSrc || handled.page !== page) {
+                handled = { source: currentSrc, page, intro: false, outro: false };
+                playback.set(video, handled);
+            }
+
+            const { intro, outro } = settings;
+            if (!handled.intro && intro > 0 && intro < duration) {
+                handled.intro = true;
+                if (currentTime < intro) {
+                    video.currentTime = intro;
+                    return;
+                }
+            }
+            if (!handled.outro && outro > 0 && outro < duration &&
+                currentTime >= duration - outro && currentTime < duration) {
+                handled.outro = true;
+                if (!moveNext()) video.currentTime = duration;
+            }
+        }, true);
+    }
 
     function pickNext() {
         const entries = [...document.querySelectorAll('.juji_list a[href]')].flatMap((link) => {
@@ -153,6 +221,7 @@
     if (window === window.top) {
         if (!isSite(location) || !playPage.test(location.pathname)) return;
         const children = new Map();
+        const skipSettings = readSkipSettings();
         const moveNext = () => {
             const next = pickNext();
             if (!next) return false;
@@ -165,11 +234,13 @@
             // 焦点在父页面时，跨域消息不能传递用户激活。原生全屏 iframe 本身。
             return frame ? enterNativeFullscreen(frame) : toggleLocalPlayerFullscreen();
         });
+        bindPlaybackSkips(() => skipSettings, moveNext);
         const stateOf = () => {
             const next = pickNext();
             return {
                 enabled: Boolean(next), label: next?.label || '',
                 parentFullscreen: Boolean(document.fullscreenElement?.matches(frameSelector)),
+                skipSettings,
             };
         };
         const playerFrame = (source, origin) => [...document.querySelectorAll(frameSelector)]
@@ -199,6 +270,7 @@
             }
             previous = key;
         }, { attributes: true, attributeFilter: ['class', 'href', 'aria-current', 'src'], characterData: true });
+        registerSkipSettings(skipSettings, schedule);
         window.addEventListener('popstate', schedule);
         document.addEventListener('fullscreenchange', schedule);
         return;
@@ -223,15 +295,21 @@
         }
         return toggleLocalPlayerFullscreen();
     });
+    bindPlaybackSkips(() => state?.skipSettings, moveNext);
     const refresh = watch(() => {
         if (state) render(state, moveNext);
     });
     window.addEventListener('message', (event) => {
         if (event.source !== window.parent || event.origin !== origin ||
             event.data?.channel !== channel || event.data.type !== 'state') return;
+        const { intro, outro } = event.data.skipSettings || {};
         state = {
             enabled: event.data.enabled === true, label: String(event.data.label || ''),
             parentFullscreen: event.data.parentFullscreen === true,
+            skipSettings: {
+                intro: validSeconds(intro) ? intro : 0,
+                outro: validSeconds(outro) ? outro : 0,
+            },
         };
         clearInterval(timer);
         refresh();
